@@ -1,0 +1,20 @@
+QuickDensity: notice
+
+Copyright (C) 2026 J. Scott King.
+
+QuickDensity is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. The full license is in LICENSE.txt, and the source
+code is at https://github.com/jscottyk/quickdensity.
+
+This is a beta. It is provided WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Readings can be wrong: check important
+readings against another instrument or program.
+
+Third-party software
+QuickDensity runs spotread from ArgyllCMS (c) Graeme W. Gill, licensed under the GNU Affero General
+Public License v3. ArgyllCMS is not included with QuickDensity; you install it yourself
+(https://www.argyllcms.com). QuickDensity does not include or link any ArgyllCMS code.
+
+QuickDensity is not affiliated with or endorsed by X-Rite. X-Rite, i1Pro and i1Profiler are
+trademarks of X-Rite, Incorporated.
