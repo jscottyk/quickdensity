@@ -1,4 +1,4 @@
-QuickDensity 0.2.00 Beta (21)
+QuickDensity 0.2.00 Beta (25)
 
 QuickDensity takes quick spot density readings with an X-Rite i1Pro 2 or i1Pro 3.
 Calibrate once, then read with the instrument's button or the Read button. Each reading shows
@@ -27,8 +27,8 @@ WHAT YOU NEED
 
      macOS marks the download as coming from the internet and, because Argyll is not
      signed by Apple, will not run it. QuickDensity says so and offers "Allow ArgyllCMS",
-     which removes that mark from the Argyll folder. (In Terminal it is:
-     xattr -dr com.apple.quarantine <the Argyll_V... folder>)
+     which removes that mark from the Argyll_V... folder and nothing else. Keep the folder
+     whole: if spotread has been moved out of it, only the spotread file is changed.
 
   To check Argyll works, plug in the instrument and run spotread "-?" in Terminal
   (with the Argyll bin folder on your PATH, or the full path to spotread). It lists the
@@ -39,11 +39,13 @@ WHAT YOU NEED
 
 INSTALL
 
+Download QuickDensity only from https://github.com/jscottyk/quickdensity/releases. The page shows
+the zip's SHA-256 checksum; to compare, run  shasum -a 256  followed by the zip's path in Terminal.
+
 1. Unzip and drag QuickDensity.app to Applications.
 2. Open it. The beta is not notarized by Apple, so macOS will refuse the first time.
    Go to System Settings > Privacy & Security, scroll down, and click "Open Anyway" next to
    QuickDensity. Then open it again and confirm.
-   (Or, in Terminal:  xattr -dr com.apple.quarantine /Applications/QuickDensity.app )
 
 
 BEFORE YOU START
@@ -69,7 +71,7 @@ USING IT
    and Status T.
 6. Save: New CSV... starts a file and keeps saving each reading to it. Add to CSV... adds to
    an earlier QuickDensity file.
-7. Clear: ends the current set, for example when you move on to the next print. Numbering
+7. Clear readings: ends the current set, for example when you move on to the next print. Numbering
    starts again at 1, saving to the current file stops, and the next New CSV... holds only
    the readings taken after the clear. If some readings are not saved, QuickDensity asks
    first. The paper reading is kept; read the paper again if the next print is on a
@@ -95,7 +97,9 @@ and the latest log file from:
 
     ~/Library/Logs/QuickDensity/
 
-(In Finder: Go > Go to Folder..., then paste that path.)
+(In Finder: Go > Go to Folder..., then paste that path.) The log includes your instrument's
+serial number, and issues on GitHub are public: delete the number after "S/N" first if you
+don't want to share it. QuickDensity keeps the newest 20 logs.
 
 QuickDensity is free software under the GNU GPL, version 3 or later: see NOTICE.txt and
 LICENSE.txt. Source code and releases: https://github.com/jscottyk/quickdensity

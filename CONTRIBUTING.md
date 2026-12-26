@@ -10,7 +10,7 @@ Open an issue with:
 - the instrument model, the Mac, and the macOS version
 - the ArgyllCMS version and how it was installed (Homebrew or argyllcms.com)
 - what you did, what you expected, and what you saw, with a screenshot if it helps
-- the session log from `~/Library/Logs/QuickDensity/` (the file whose time matches the problem)
+- the session log from `~/Library/Logs/QuickDensity/` (the file whose time matches the problem); it includes the instrument's serial number after `S/N`, so delete that first if you don't want it public
 
 ## Pull requests
 

@@ -3,175 +3,21 @@
 // sends it keystrokes, and parses its density output.
 //
 // Run `QuickDensity --selftest` to check the parser against a recorded spotread transcript.
+// The spotread session itself is in Spotread.swift.
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-// MARK: - Finding spotread
+// MARK: - Parser
 
-/// Where ArgyllCMS's spotread is. Homebrew is the documented install, but testers may have
-/// MacPorts or the download from argyllcms.com unpacked somewhere in their home folder.
-/// Order: QUICKDENSITY_SPOTREAD (a stand-in for testing), the path the user chose, Homebrew,
-/// MacPorts, /usr/local, unpacked Argyll_V* folders (newest version first), then the login shell's PATH.
-enum SpotreadLocator {
-    static let defaultsKey = "spotreadPath"
-    static let fixed = ["/opt/homebrew/bin/spotread", "/opt/local/bin/spotread", "/usr/local/bin/spotread"]
-
-    /// Folders searched for an unpacked Argyll_V* folder. Downloads, Desktop and Documents are
-    /// left out on purpose: listing them makes macOS ask the user for permission. A copy there is
-    /// found with Choose spotread… (a file picked in an Open panel needs no permission prompt).
-    static func searchRoots(home: String) -> [String] {
-        [home, home + "/Applications", "/Applications", "/usr/local", "/opt"]
-    }
-
-    /// "Argyll_V3.4.1" -> [3, 4, 1]; nil for anything else.
-    static func argyllVersion(_ name: String) -> [Int]? {
-        guard name.hasPrefix("Argyll_V") else { return nil }
-        let parts = name.dropFirst("Argyll_V".count).split(separator: ".").map { Int($0) }
-        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
-        return parts.compactMap { $0 }
-    }
-
-    /// spotread paths inside Argyll_V* folders under the search roots, newest version first.
-    static func unpacked(home: String, list: (String) -> [String]) -> [String] {
-        var found: [([Int], String)] = []
-        for root in searchRoots(home: home) {
-            for name in list(root) {
-                if let v = argyllVersion(name) { found.append((v, root + "/" + name + "/bin/spotread")) }
-            }
-        }
-        return found.sorted { $1.0.lexicographicallyPrecedes($0.0) }.map { $0.1 }
-    }
-
-    static func find(env: String?, saved: String?, home: String,
-                     isExecutable: (String) -> Bool, list: (String) -> [String],
-                     shellLookup: () -> String?) -> String? {
-        if let env { return env }
-        if let saved, isExecutable(saved) { return saved }
-        for c in fixed where isExecutable(c) { return c }           // stop before listing any folder
-        for c in unpacked(home: home, list: list) where isExecutable(c) { return c }
-        if let s = shellLookup(), isExecutable(s) { return s }
-        return nil
-    }
-
-    /// The real lookup on this Mac.
-    static func locate() -> String? {
-        let fm = FileManager.default
-        return find(env: ProcessInfo.processInfo.environment["QUICKDENSITY_SPOTREAD"],
-                    saved: UserDefaults.standard.string(forKey: defaultsKey),
-                    home: NSHomeDirectory(),
-                    isExecutable: { fm.isExecutableFile(atPath: $0) },
-                    list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] },
-                    shellLookup: loginShellLookup)
-    }
-
-    /// `command -v spotread` in the user's login shell, for an Argyll bin folder added to PATH
-    /// in .zprofile or .zshrc as Argyll's install notes suggest. Gives up after 3 seconds.
-    static func loginShellLookup() -> String? {
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: shell)
-        p.arguments = ["-l", "-i", "-c", "command -v spotread"]
-        let out = Pipe()
-        p.standardOutput = out; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let deadline = Date().addingTimeInterval(3)
-        while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate(); return nil }
-        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { $0.hasPrefix("/") }
-    }
-
-    /// True if macOS marked the file as downloaded from the internet. The argyllcms.com
-    /// binaries are not signed by Apple, so macOS refuses to run them while this mark is set.
-    static func isQuarantined(_ path: String) -> Bool {
-        getxattr(path, "com.apple.quarantine", nil, 0, 0, 0) >= 0
-    }
-
-    /// The folder to clear: the Argyll_V* folder if spotread is in one, otherwise spotread's own folder.
-    static func quarantineRoot(_ path: String) -> String {
-        let bin = (path as NSString).deletingLastPathComponent
-        let parent = (bin as NSString).deletingLastPathComponent
-        return argyllVersion((parent as NSString).lastPathComponent) != nil ? parent : bin
-    }
-}
-
-// MARK: - Parser (pure, no UI; exercised by --selftest)
-
-enum PromptKind: Equatable { case calibrate, read, retry }
-enum ParserEvent: Equatable { case line(String), prompt(PromptKind) }
-
-/// Splits spotread's pty output into lines and prompts.
-/// Output arrives with \r\n line ends, and prompts end in ": " with no newline.
-struct LineSplitter {
-    private var buffer = String.UnicodeScalarView()
-
-    mutating func feed(_ text: String) -> [ParserEvent] {
-        buffer.append(contentsOf: text.unicodeScalars)
-        var out: [ParserEvent] = []
-        // Split on unicode scalars: in Swift, "\r\n" is one Character, so a Character search misses it.
-        while let r = buffer.firstIndex(where: { $0 == "\n" || $0 == "\r" }) {
-            let line = String(String.UnicodeScalarView(buffer[..<r])).trimmingCharacters(in: .whitespaces)
-            buffer.removeSubrange(...r)
-            // A prompt that arrived in the same chunk as the text after it ends up inside a full line.
-            if let k = LineSplitter.promptKind(line) { out.append(.prompt(k)) }
-            else if !line.isEmpty { out.append(.line(line)) }
-        }
-        if let k = LineSplitter.promptKind(String(buffer).trimmingCharacters(in: .whitespaces)) {
-            out.append(.prompt(k)); buffer = String.UnicodeScalarView()
-        }
-        return out
-    }
-
-    static func promptKind(_ line: String) -> PromptKind? {
-        // The prompt may be followed by the echo of the key that answered it (e.g. "...take a reading: q").
-        guard let colon = line.lastIndex(of: ":"),
-              line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).count <= 1 else { return nil }
-        let t = String(line[...colon])
-        if t.contains("take a reading") { return .read }
-        if t.contains("Q to abort") { return .calibrate }
-        if t.contains("retry") { return .retry }
-        return nil
-    }
-
-    /// Whatever is left that is not a full line (used when the process ends).
-    mutating func remainder() -> String? {
-        let t = String(buffer).trimmingCharacters(in: .whitespacesAndNewlines)
-        buffer = String.UnicodeScalarView()
-        return t.isEmpty ? nil : t
-    }
-}
-
-/// Recognises spotread messages the app must act on beyond prompts.
-enum SpotreadNotice {
-    /// spotread prints this when the instrument stops answering on USB. It then repeats it without end.
-    /// spotread prints this, then its whole usage text, when no instrument is plugged in.
-    static func isNoInstrument(_ line: String) -> Bool {
-        line.contains("no instrument detected")
-    }
-    static let noInstrumentMessage = "No instrument found. Plug in the i1Pro, then click Restart."
-
+extension SpotreadNotice {
     /// spotread prints this, then exits (status 255), when the instrument refuses the -F filter setting.
     static func isFilterUnsupported(_ line: String) -> Bool {
         line.contains("filter not supported by instrument")
     }
+
     static func filterUnsupportedMessage(_ condition: Condition) -> String {
         "This i1Pro cannot measure \(condition.rawValue) (spotread: setting requested filter not supported by instrument). Choose M0 under Condition. Your readings are kept."
-    }
-
-    static func isUSBError(_ line: String) -> Bool {
-        line.contains("icoms_usb_transaction") || line.contains("ReadPipeAsync failed")
-    }
-
-    /// The message to show for "Calibration failed with '<reason>' (...)", or nil for any other line.
-    static func calibrationFailure(_ line: String) -> String? {
-        guard let start = line.range(of: "Calibration failed with '") else { return nil }
-        let rest = line[start.upperBound...]
-        let reason = rest.firstIndex(of: "'").map { String(rest[..<$0]) } ?? String(rest)
-        if reason.localizedCaseInsensitiveContains("sensor position") {
-            return "Calibration failed: the i1Pro 3 is not seated on its white tile (spotread: \(reason)). Seat it fully on the tile, then click Calibrate."
-        }
-        return "Calibration failed (spotread: \(reason)). Put the i1Pro 3 on its white tile, then click Calibrate."
     }
 }
 
@@ -197,13 +43,8 @@ enum AssembledReading: Equatable {
 struct ReadingAssembler {
     private var partial: ParsedReading?
 
-    static func numbers(after marker: String, in line: String) -> [Double] {
-        guard let r = line.range(of: marker) else { return [] }
-        return line[r.upperBound...].split(whereSeparator: { $0 == " " || $0 == "," }).compactMap { Double($0) }
-    }
-
     mutating func take(line: String) {
-        let n = ReadingAssembler.numbers
+        let n = numbers(after:in:)
         if line.hasPrefix("Result is XYZ:") {
             var p = ParsedReading()
             p.xyz = Array(n("XYZ:", line).prefix(3))
@@ -243,7 +84,7 @@ struct ReadingAssembler {
 enum SelfTest {
     static let transcript = [
         "\r\nSpot read needs a calibration before continuing\r\n\r\n",
-        "Place the instrument on its reflective white reference S/N 2011953,\r\n and then hit any key to continue,\r\n or hit Esc or Q to abort: ",
+        "Place the instrument on its reflective white reference S/N 0000000,\r\n and then hit any key to continue,\r\n or hit Esc or Q to abort: ",
         " \r\nCalibration complete\r\n\r\n",
         "Place instrument on spot to be measured,\r\nand hit [A-Z] to read white and setup FWA compensation (keyed to letter)\r\n",
         "[a-z] to read and make FWA compensated reading from keyed reference\r\n'r' to set reference, 's' to save spectrum,\r\n",
@@ -293,15 +134,28 @@ enum SelfTest {
         check(find(env: "/fake") == "/fake", "QUICKDENSITY_SPOTREAD wins")
         check(SpotreadLocator.find(env: nil, saved: nil, home: home, isExecutable: { $0 == "/p/spotread" }, list: { _ in [] }, shellLookup: { "/p/spotread" }) == "/p/spotread", "login shell PATH used last")
         check(SpotreadLocator.find(env: nil, saved: nil, home: home, isExecutable: { _ in false }, list: { _ in [] }, shellLookup: { nil }) == nil, "nothing found")
-        check(SpotreadLocator.quarantineRoot("/Users/t/Argyll_V3.4.1/bin/spotread") == "/Users/t/Argyll_V3.4.1", "quarantine cleared on the Argyll folder")
-        check(SpotreadLocator.quarantineRoot("/Users/t/tools/spotread") == "/Users/t/tools", "quarantine cleared on spotread's folder otherwise")
+        let target = SpotreadLocator.quarantineTarget, clear = SpotreadLocator.clearQuarantineArguments
+        check(target("/Users/t/Argyll_V3.4.1/bin/spotread") == "/Users/t/Argyll_V3.4.1", "quarantine cleared on the Argyll folder")
+        check(["/Users/t/spotread", "/Users/t/Downloads/spotread", "/Users/t/Downloads/bin/spotread", "/Users/t/Argyll_V3.4.1 2/bin/spotread"].allSatisfy { target($0) == $0 },
+              "quarantine cleared on spotread alone anywhere else")
+        check(clear("/Users/t/Argyll_V3.4.1").first == "-drs" && clear("/Users/t/Downloads/spotread").first == "-d", "quarantine cleared recursively only on an Argyll folder")
+        let shellOutput = SpotreadLocator.spotreadPath
+        check(shellOutput("Welcome\n/opt/argyll/bin/spotread\n/bin/echo\n") == "/opt/argyll/bin/spotread" && shellOutput("/bin/echo\n") == nil, "login shell: only a file named spotread is accepted")
+
+        // Limits on spotread's output and on old logs (build 25).
+        var flood = LineSplitter()
+        for _ in 0..<100 { _ = flood.feed(String(repeating: "x", count: 8192)) }
+        check((flood.remainder()?.count ?? 0) <= LineSplitter.longestLine, "output without line ends is not kept without limit")
+        check(flood.feed("Calibration complete\r\n") == [.line("Calibration complete")], "normal lines read after such output")
+        let logs = (10...35).map { "spotread-20261201-1200\($0).log" }
+        check(SpotreadSession.oldLogs(logs.shuffled() + ["notes.txt", "spotread-mine.log"], keeping: 20) == Array(logs.prefix(6)), "only the oldest session logs are removed")
 
         // Suspect readings and the CSV upgrade for files from builds 3–9.
         check(Reading.isSuspect(3.661432) && !Reading.isSuspect(1.817381) && !Reading.isSuspect(3.0), "suspect threshold: above 3.0 only")
         check(DensityModel.csvHeader.hasSuffix(",suspect"), "CSV ends with suspect column")
         let old = DensityModel.headerBeforeSuspect + "\nS,1,\"a, b\",t\nS,2,,t\n"
         let up = DensityModel.upgradedToSuspect(old)
-        check(DensityModel.headerLine(up) == DensityModel.csvHeader, "old CSV header upgraded")
+        check(CSVText.headerLine(up) == DensityModel.csvHeader, "old CSV header upgraded")
         check(up == DensityModel.csvHeader + "\nS,1,\"a, b\",t,\nS,2,,t,\n", "old CSV rows get an empty suspect value")
 
         // Messages spotread prints that are not prompts.
@@ -371,16 +225,18 @@ enum SelfTest {
         check(csvField("=1+1") == "\"'=1+1\"", "CSV formula guard")
         check(csvField("a \"b\"") == "\"a \"\"b\"\"\"", "CSV quote escaping")
         check(csvField("\t=1") == "\"'\t=1\"", "CSV formula guard, leading tab")
+        check([" =1", "\n=1", "\r\n=1", "\u{FF1D}1", "=\u{0301}1", "\u{00A0}@x"].allSatisfy { csvField($0).hasPrefix("\"'") }, "CSV formula guard: leading spaces, full-width and combining characters")
+        check(csvField(" step 4") == "\" step 4\"" && csvField("a=b") == "\"a=b\"", "CSV ordinary labels unchanged")
         check(csvNumber(0.05080 - 0.05083) == "0.0000", "CSV negative zero shown as 0.0000")
         check(csvNumber(-0.0123) == "-0.0123", "CSV negative value kept")
         let excel = "\u{FEFF}" + DensityModel.csvHeader + "\r\n1,2\r\n"
-        let norm = DensityModel.normalizedCSV(excel)
-        check(DensityModel.headerLine(norm) == DensityModel.csvHeader, "Excel CSV (BOM, CRLF) header recognised")
+        let norm = CSVText.normalizedCSV(excel)
+        check(CSVText.headerLine(norm) == DensityModel.csvHeader, "Excel CSV (BOM, CRLF) header recognised")
         check(!norm.contains("\r") && norm.hasSuffix("\n"), "Excel CSV line ends normalised")
         check(DensityModel.csvHeader.hasPrefix("session,number,"), "CSV has session column")
         let file = "h\nS1,1,a\nS2,1,b\nS2,2,c\n"
-        check(DensityModel.prefix(keeping: file, droppingSession: "S2") == "h\nS1,1,a\n", "Add drops this session's earlier rows")
-        check(DensityModel.prefix(keeping: "h\nS1,1,a", droppingSession: "S2") == "h\nS1,1,a\n", "Add keeps other sessions, ends with newline")
+        check(CSVText.prefix(keeping: file, droppingSession: "S2") == "h\nS1,1,a\n", "Add drops this session's earlier rows")
+        check(CSVText.prefix(keeping: "h\nS1,1,a", droppingSession: "S2") == "h\nS1,1,a\n", "Add keeps other sessions, ends with newline")
 
         // Clear starts a new set (build 19).
         let m = DensityModel()
@@ -398,24 +254,18 @@ enum SelfTest {
         check(m.sessionID != idBefore, "after Clear, a new session ID")
         check(m.paper != nil, "after Clear, the paper reference is kept")
         let earlier = "h\n\(idBefore),1,a\n\(idBefore),2,b\n"
-        check(DensityModel.prefix(keeping: earlier, droppingSession: m.sessionID) == earlier,
+        check(CSVText.prefix(keeping: earlier, droppingSession: m.sessionID) == earlier,
               "Add to CSV after Clear keeps the earlier set's rows")
 
         // Settings carried over from the old bundle ID (0.2.00).
-        let suite = "quickdensity.selftest.\(UUID().uuidString)"
-        if let d = UserDefaults(suiteName: suite) {
-            d.set("Status T", forKey: "mode")
-            let copied = SettingsMigration.run(legacy: ["mode": "ISO Visual", "xrga": false], into: d)
-            check(copied == 1 && d.string(forKey: "mode") == "Status T" && d.object(forKey: "xrga") as? Bool == false,
-                  "old settings copied once, without overwriting new ones")
-            check(SettingsMigration.run(legacy: ["condition": "M1"], into: d) == 0 && d.string(forKey: "condition") == nil,
-                  "settings are carried over only on the first launch")
-            d.removePersistentDomain(forName: suite)
-        }
-        // removePersistentDomain leaves an empty plist behind; delete it so test runs leave nothing.
-        let leftover = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Preferences/\(suite).plist")
-        try? FileManager.default.removeItem(at: leftover)
+        // An in-memory store: a UserDefaults suite left a settings file behind after each run (build 21).
+        let store = MemoryStore()
+        store.set("Status T", forKey: "mode")
+        let copied = SettingsMigration.run(legacy: ["mode": "ISO Visual", "xrga": false], into: store)
+        check(copied == 1 && store.object(forKey: "mode") as? String == "Status T" && store.object(forKey: "xrga") as? Bool == false,
+              "old settings copied once, without overwriting new ones")
+        check(SettingsMigration.run(legacy: ["condition": "M1"], into: store) == 0 && store.object(forKey: "condition") == nil,
+              "settings are carried over only on the first launch")
 
         // Clear paper (build 20).
         let p = DensityModel()
@@ -429,6 +279,10 @@ enum SelfTest {
         check(p.readings.count == 1 && p.readings[0].paper == ref, "Clear paper keeps existing readings and their paper reference")
         check(p.nextNumber == 3, "Clear paper does not restart numbering")
 
+        check(SpotreadNotice.isWrongPosition("Spot read failed due to the sensor being in the wrong position"), "wrong sensor position recognised")
+        check(SpotreadOwner.parents(psOutput: "  501 /opt/homebrew/bin/spotread\n    1 spotread\n  77 /bin/zsh\n 12 /x/spotreader\n") == [501, 1],
+              "spotread's parent processes found")
+
         check(ColumnSpec.autosaveName(.isoVisual) != ColumnSpec.autosaveName(.statusT), "column widths saved separately per view")
         check(ColumnSpec.all(.isoVisual).last?.id == "lab", "Lab is the last column (takes the spare width)")
 
@@ -439,6 +293,19 @@ enum SelfTest {
 
 // MARK: - Settings carried over from the old bundle ID
 
+/// The part of UserDefaults the settings carry-over needs, so the self-test can use memory instead.
+protocol SettingsStore: AnyObject {
+    func object(forKey key: String) -> Any?
+    func set(_ value: Any?, forKey key: String)
+}
+
+extension UserDefaults: SettingsStore {}
+final class MemoryStore: SettingsStore {
+    private var values: [String: Any] = [:]
+    func object(forKey key: String) -> Any? { values[key] }
+    func set(_ value: Any?, forKey key: String) { values[key] = value }
+}
+
 /// Builds up to 20 used the bundle ID com.studiolagoena.quickdensity; from 0.2.00 it is
 /// io.github.jscottyk.quickdensity. Settings live under the bundle ID, so on first launch the old
 /// settings are copied once. Keys already set under the new ID are never overwritten.
@@ -448,8 +315,8 @@ enum SettingsMigration {
 
     /// Returns the number of keys copied.
     @discardableResult
-    static func run(legacy: [String: Any]?, into d: UserDefaults) -> Int {
-        guard !d.bool(forKey: doneKey) else { return 0 }
+    static func run(legacy: [String: Any]?, into d: SettingsStore) -> Int {
+        guard d.object(forKey: doneKey) as? Bool != true else { return 0 }
         var n = 0
         for (k, v) in legacy ?? [:] where d.object(forKey: k) == nil {
             d.set(v, forKey: k); n += 1
@@ -464,193 +331,6 @@ enum SettingsMigration {
     }
 }
 
-// MARK: - Version
-
-enum AppVersion {
-    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
-    static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0" }
-    /// e.g. "v0.1.00 Beta (1)"
-    static var display: String { "v\(version) Beta (\(build))" }
-}
-
-// MARK: - Formatting helpers
-
-func fmt(_ x: Double?, _ places: Int) -> String {
-    guard let x else { return "–" }
-    let s = String(format: "%.\(places)f", x)
-    return s.hasPrefix("-") && Double(s) == 0 ? String(s.dropFirst()) : s
-}
-
-func csvField(_ s: String) -> String {
-    var v = s
-    if let f = v.first, "=+-@\t\r".contains(f) { v = "'" + v }
-    return "\"" + v.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-}
-
-/// CSV number: four decimals, never "-0.0000".
-func csvNumber(_ x: Double?) -> String {
-    guard let x else { return "" }
-    let s = String(format: "%.4f", x)
-    return s.hasPrefix("-") && Double(s) == 0 ? String(s.dropFirst()) : s
-}
-
-extension Array {
-    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
-}
-
-@discardableResult
-func runQuiet(_ path: String, _ args: [String]) -> Int32 {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: path)
-    p.arguments = args
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
-}
-
-// MARK: - spotread session
-
-final class SpotreadSession {
-    private var process: Process?
-    private var master: Int32 = -1
-    private var source: DispatchSourceRead?
-    private var log: FileHandle?
-    private var logBytes = 0
-    private static let logLimit = 20_000_000    // a stuck spotread once wrote 1.7 GB
-    private(set) var stopping = false
-    var onText: ((String) -> Void)?
-    var onExit: ((Int32, Process.TerminationReason) -> Void)?
-
-    func start(path: String, arguments: [String]) throws {
-        func fail(_ msg: String) -> NSError { NSError(domain: "QuickDensity", code: 1, userInfo: [NSLocalizedDescriptionKey: msg]) }
-        let m = posix_openpt(O_RDWR | O_NOCTTY)
-        guard m >= 0 else { throw fail("Could not open a pseudo-terminal") }
-        guard grantpt(m) == 0, unlockpt(m) == 0, let name = ptsname(m) else { close(m); throw fail("Could not set up the pseudo-terminal") }
-        _ = fcntl(m, F_SETFD, FD_CLOEXEC)
-        let s = open(String(cString: name), O_RDWR | O_NOCTTY)
-        guard s >= 0 else { close(m); throw fail("Could not open the pseudo-terminal") }
-
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = arguments
-        p.environment = ["TERM": "xterm", "LANG": "en_US.UTF-8", "HOME": NSHomeDirectory(),
-                         "PATH": (path as NSString).deletingLastPathComponent + ":/opt/homebrew/bin:/usr/bin:/bin"]
-        let h = FileHandle(fileDescriptor: s, closeOnDealloc: false)
-        p.standardInput = h; p.standardOutput = h; p.standardError = h
-        p.terminationHandler = { [weak self] proc in
-            let status = proc.terminationStatus, reason = proc.terminationReason
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.drain()                       // read any output still waiting before judging the exit
-                self.source?.cancel(); self.source = nil
-                self.writeLog("[exit status \(status), \(reason == .uncaughtSignal ? "signal" : "exit")]\n")
-                try? self.log?.close(); self.log = nil
-                self.onExit?(status, reason)
-            }
-        }
-        openLog(arguments: arguments)
-        do { try p.run() } catch { close(s); close(m); throw error }
-        close(s)
-        master = m
-        process = p
-        let src = DispatchSource.makeReadSource(fileDescriptor: m, queue: .main)
-        src.setEventHandler { [weak self] in self?.readAvailable() }
-        src.setCancelHandler { close(m) }          // the only place the master fd is closed
-        src.resume()
-        source = src
-    }
-
-    private func openLog(arguments: [String]) {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/QuickDensity")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"
-        let url = dir.appendingPathComponent("spotread-\(f.string(from: Date())).log")
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        log = try? FileHandle(forWritingTo: url)
-        writeLog("[QuickDensity \(AppVersion.display)] [spotread \(arguments.joined(separator: " "))]\n")
-    }
-
-    private func writeLog(_ s: String) {
-        guard let h = log, logBytes < Self.logLimit, let d = s.data(using: .utf8) else { return }
-        logBytes += d.count
-        try? h.write(contentsOf: d)
-        if logBytes >= Self.logLimit { try? h.write(contentsOf: Data("\n[log stopped at 20 MB]\n".utf8)) }
-    }
-
-    @discardableResult
-    private func readOnce() -> Bool {
-        guard master >= 0 else { return false }
-        var b = [UInt8](repeating: 0, count: 8192)
-        let n = read(master, &b, b.count)
-        if n < 0 && (errno == EINTR || errno == EAGAIN) { return false }
-        if n <= 0 { source?.cancel(); source = nil; master = -1; return false }
-        let text = String(decoding: b[0..<n], as: UTF8.self)
-        writeLog(text)
-        onText?(text)
-        return true
-    }
-
-    private func readAvailable() { readOnce() }
-
-    private func drain() {
-        guard master >= 0 else { return }
-        var fds = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
-        while master >= 0, poll(&fds, 1, 0) > 0, readOnce() { fds.fd = master }
-    }
-
-    func send(_ s: String) {
-        guard master >= 0 else { return }
-        writeLog("[sent \(s.debugDescription)]\n")
-        let bytes = Array(s.utf8)
-        _ = bytes.withUnsafeBufferPointer { write(master, $0.baseAddress, $0.count) }
-    }
-
-    /// Asynchronous stop: q at the reading prompt, q again at "retry", then terminate if needed.
-    func stop() {
-        guard let p = process, p.isRunning else { return }
-        stopping = true
-        send("q")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.send("q") }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { if p.isRunning { p.terminate() } }
-    }
-
-    /// Synchronous stop, for app quit.
-    func stopNow() {
-        guard let p = process, p.isRunning else { return }
-        stopping = true
-        // Read synchronously from here on. Safe only because this runs on the main thread: the
-        // cancel handler that closes the fd is queued on main and cannot run until we return.
-        source?.cancel(); source = nil
-        send("q"); pump(0.4); send("q"); pump(1.5, until: { !p.isRunning })
-        var how = "after q"
-        if p.isRunning { p.terminate(); pump(1.0, until: { !p.isRunning }); how = "after SIGTERM" }
-        if p.isRunning { kill(p.processIdentifier, SIGKILL); pump(0.5, until: { !p.isRunning }); how = "after SIGKILL" }
-        if p.isRunning { writeLog("[still running at quit]\n") }
-        else {
-            let end = p.terminationReason == .uncaughtSignal ? "signal \(p.terminationStatus)" : "exit code \(p.terminationStatus)"
-            writeLog("[ended: \(end), \(how)]\n")
-        }
-        master = -1    // the cancelled source's handler (captured fd) closes it; nothing here may use it again
-        try? log?.close(); log = nil
-    }
-
-    /// Reads and logs output for up to `seconds`, without the main queue.
-    private func pump(_ seconds: Double, until done: () -> Bool = { false }) {
-        let end = Date().addingTimeInterval(seconds)
-        var b = [UInt8](repeating: 0, count: 8192)
-        while Date() < end && !done() {
-            guard master >= 0 else { usleep(50_000); continue }
-            var fds = pollfd(fd: master, events: Int16(POLLIN), revents: 0)
-            if poll(&fds, 1, 50) > 0 {
-                let n = read(master, &b, b.count)
-                if n > 0 { writeLog(String(decoding: b[0..<n], as: UTF8.self)) } else { usleep(50_000) }
-            }
-        }
-    }
-}
-
-// MARK: - Model
-
 enum DisplayMode: String, CaseIterable, Identifiable {
     case isoVisual = "ISO Visual", statusT = "Status T"
     var id: String { rawValue }
@@ -664,6 +344,7 @@ enum Condition: String, CaseIterable, Identifiable {
     var flag: String? {
         switch self { case .m0: return nil; case .m1: return "5"; case .m2: return "u" }
     }
+
     /// spotread's arguments for a session with this condition.
     func spotreadArguments(xrga: Bool) -> [String] {
         ["-d", "-A", xrga ? "X" : "N"] + (flag.map { ["-F", $0] } ?? [])
@@ -671,17 +352,6 @@ enum Condition: String, CaseIterable, Identifiable {
     var title: String {
         switch self { case .m0: return "M0 (no filter)"; case .m1: return "M1 (D50, includes UV)"; case .m2: return "M2 (UV cut)" }
     }
-}
-
-enum DeviceState: Equatable {
-    case starting, needsCalibration, calibrating, ready, reading
-    case retry               // a reading failed; spotread waits for a key to try again
-    case busy(String)        // the instrument is held by other software
-    case stray               // another spotread is already running
-    case failed(String)
-    case noSpotread          // ArgyllCMS's spotread was not found
-    case quarantined(String) // macOS blocks the downloaded Argyll; the folder to clear
-    case stopped
 }
 
 struct PaperRef: Equatable {
@@ -708,14 +378,13 @@ struct Reading: Identifiable {
     static func isSuspect(_ isoVisual: Double) -> Bool { isoVisual > 3.0 }
 }
 
-final class DensityModel: ObservableObject {
-    @Published var state: DeviceState = .stopped
+// MARK: - Model
+
+final class DensityModel: SpotreadController {
     @Published var readings: [Reading] = []          // every reading since the last Clear; the CSV holds all of them
     @Published var paper: PaperRef?
     @Published var paperArmed = false                // the next reading becomes the paper reference
     @Published var csvURL: URL?
-    @Published var lastCalibrated: Date?
-    @Published var lastMessage = ""
     @Published var mode: DisplayMode = DisplayMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .isoVisual {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode") }
     }
@@ -729,15 +398,8 @@ final class DensityModel: ObservableObject {
         didSet { UserDefaults.standard.set(condition.rawValue, forKey: "condition"); measurementBasisChanged() }
     }
 
-    private var session: SpotreadSession?
-    private var splitter = LineSplitter()
     private var assembler = ReadingAssembler()
-    private var recentLines: [String] = []
-    private var usbErrors = 0
-    private var usbLost = false
-    private var noInstrument = false     // spotread said no instrument was detected
-    private var filterUnsupported = false    // the instrument refused the -F filter setting
-    private var watchdog: DispatchWorkItem?
+    private var filterUnsupported = false
     private var csvWork: DispatchWorkItem?
     // The settings of the running session (they may differ from the stored settings during a restart).
     private var sessionXRGA = true
@@ -755,109 +417,38 @@ final class DensityModel: ObservableObject {
     /// It is the CSV's session ID, so each set is its own session in a file.
     private(set) var sessionStart = Date()
 
-    // MARK: session control
-
-    /// The spotread this session uses; found again at each start.
-    @Published private(set) var spotreadPath: String?
-
-    func start() {
-        guard session == nil else { return }
-        guard let path = SpotreadLocator.locate() else {
-            spotreadPath = nil
-            state = .noSpotread
-            return
-        }
-        spotreadPath = path
-        if SpotreadLocator.isQuarantined(path) {
-            state = .quarantined(SpotreadLocator.quarantineRoot(path))
-            return
-        }
-        if NSWorkspace.shared.runningApplications.contains(where: { $0.localizedName == "i1Profiler" }) {
-            state = .busy("i1Profiler has the i1Pro 3. Quit i1Profiler, then click Retry.")
-            return
-        }
-        if runQuiet("/usr/bin/pgrep", ["-x", "spotread"]) == 0 { state = .stray; return }
-        if runQuiet("/usr/bin/pgrep", ["-f", "i1Pro3 -plugin"]) == 0 {
-            state = .busy("X-Rite's device service is holding the i1Pro 3. Open i1Profiler, quit it, then click Retry.")
-            return
-        }
-
-        splitter = LineSplitter(); assembler.reset(); recentLines = []
-        usbErrors = 0; usbLost = false; noInstrument = false; filterUnsupported = false
+    override var text: ReadingText {
+        ReadingText(calibrate: "Place the i1Pro 3 on its white tile, then click Calibrate.", ready: " · press the instrument button to read",
+                    readFailed: "That reading failed. Place the instrument flat on the patch, then click Read to try again.",
+                    wrongPosition: "No reading was taken: take the diffuser off the i1Pro and place it flat on the patch, then read again.")
+    }
+    override func beginSession() -> [String] {
+        assembler.reset(); filterUnsupported = false
         sessionXRGA = xrga; sessionCondition = condition
-        state = .starting
-        let s = SpotreadSession()
-        s.onText = { [weak self] in self?.handle(text: $0) }
-        s.onExit = { [weak self] st, re in self?.sessionEnded(status: st, reason: re) }
-        do {
-            try s.start(path: path, arguments: sessionCondition.spotreadArguments(xrga: sessionXRGA))
-            session = s
-            arm(30, "spotread did not respond after starting.")    // the i1Pro 3 takes about 12 s to start
-        } catch {
-            let code = (error as NSError).code
-            if (error as NSError).domain == NSPOSIXErrorDomain && code == 86 {    // EBADARCH
-                state = .failed("This copy of ArgyllCMS (\(path)) is built for Intel Macs, and Rosetta is not installed. Install Rosetta (in Terminal: softwareupdate --install-rosetta), or install ArgyllCMS with Homebrew: brew install argyll-cms. Then click Restart.")
-            } else {
-                state = .failed("Could not start spotread at \(path): \(error.localizedDescription)")
-            }
+        return sessionCondition.spotreadArguments(xrga: sessionXRGA)
+    }
+    override func take(line: String) {
+        if SpotreadNotice.isFilterUnsupported(line) { filterUnsupported = true }
+        assembler.take(line: line)
+    }
+    override func discardReading() { assembler.reset() }
+    override func exitMessage() -> String? { filterUnsupported ? SpotreadNotice.filterUnsupportedMessage(sessionCondition) : nil }
+    override func flushPendingSave() { flushPendingCSV() }
+    override func calibrationCompleted() {
+        lastMessage = Self.messageAfterCalibration(lastMessage, paperRelative: paperRelative, hasPaper: paper != nil)
+    }
+    override func finishReading() -> Bool {
+        guard let r = assembler.flush() else { return false }
+        switch r {
+        case .complete(let p): finish(p)
+        case .rejected(let why):
+            lastMessage = "spotread's output for that reading was incomplete (\(why)). Read again; details are in ~/Library/Logs/QuickDensity."
         }
-    }
-
-    /// Lets the user point at spotread (for an Argyll folder the search does not cover).
-    func chooseSpotread() {
-        let panel = NSOpenPanel()
-        panel.message = "Choose spotread. It is in the bin folder inside the ArgyllCMS folder (for example Argyll_V3.5.0/bin)."
-        panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = false; panel.treatsFilePackagesAsDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        var path = url.path
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: path + "/bin/spotread", isDirectory: &isDir) { path += "/bin/spotread" }
-        guard (path as NSString).lastPathComponent == "spotread" else {
-            lastMessage = "That is not spotread. Choose the file named spotread in ArgyllCMS's bin folder."
-            return
-        }
-        UserDefaults.standard.set(path, forKey: SpotreadLocator.defaultsKey)
-        restart()
-    }
-
-    /// Forgets a chosen path and searches again.
-    func findSpotreadAutomatically() {
-        UserDefaults.standard.removeObject(forKey: SpotreadLocator.defaultsKey)
-        restart()
-    }
-
-    /// Clears macOS's downloaded-from-the-internet mark from the Argyll folder, at the user's click.
-    func allowArgyll(_ folder: String) {
-        let status = runQuiet("/usr/bin/xattr", ["-dr", "com.apple.quarantine", folder])
-        if status != 0 {
-            state = .failed("Could not clear the mark on \(folder). In Terminal, run:\nxattr -dr com.apple.quarantine \"\(folder)\"\nthen click Restart.")
-            return
-        }
-        start()
-    }
-
-    func restart() {
-        cancelWatchdog()
-        guard let s = session else { start(); return }
-        state = .starting
-        s.onExit = { [weak self] _, _ in self?.session = nil; self?.start() }
-        s.stop()
-    }
-
-    func stopStrayAndStart() {
-        runQuiet("/usr/bin/pkill", ["-x", "spotread"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.start() }
+        return true
     }
 
     /// Writes a pending (debounced) label change now.
     func flushPendingCSV() { if csvWork != nil { csvWork?.cancel(); csvWork = nil; writeCSV() } }
-
-    func shutdown() {
-        cancelWatchdog()
-        flushPendingCSV()   // don't lose a label typed just before quitting
-        session?.stopNow()
-    }
 
     static let settingsChangedMessage = "Measurement settings changed: calibrate again and re-read the paper."
     static let rereadPaperMessage = "Now read the paper again: the earlier paper reading was taken with different settings."
@@ -875,63 +466,6 @@ final class DensityModel: ObservableObject {
         paperArmed = false
         lastMessage = Self.settingsChangedMessage
         restart()
-    }
-
-    private func sessionEnded(status: Int32, reason: Process.TerminationReason) {
-        cancelWatchdog()
-        let wasStopping = session?.stopping ?? false
-        session = nil
-        if let rest = splitter.remainder() { recentLines.append(rest) }
-        if usbLost { state = .failed(Self.usbLostMessage); return }
-        if wasStopping { state = .stopped; return }
-        if noInstrument { state = .failed(SpotreadNotice.noInstrumentMessage); return }
-        if filterUnsupported { state = .failed(SpotreadNotice.filterUnsupportedMessage(sessionCondition)); return }
-        let text = recentLines.joined(separator: "\n")
-        if text.contains("Device being used") || text.contains("0xe00002c5") || text.contains("usb_open_port") {
-            state = .busy("The i1Pro 3 is held by other software. If i1Profiler is closed, open it and quit it once, then click Retry.")
-        } else if text.contains("error from calibration") {
-            state = .failed("Calibration failed. Check the i1Pro 3 is on its white tile, then click Restart.")
-        } else {
-            let how = reason == .uncaughtSignal ? "was stopped by signal \(status)" : "exited (status \(status))"
-            state = .failed("spotread \(how). Your readings are kept.\n" + recentLines.suffix(3).joined(separator: "\n"))
-        }
-    }
-
-    // MARK: watchdog
-
-    private func arm(_ seconds: Double, _ message: String) {
-        cancelWatchdog()
-        let w = DispatchWorkItem { [weak self] in
-            guard let self, self.session != nil else { return }
-            self.state = .failed("\(message) Click Restart.\n" + self.recentLines.suffix(3).joined(separator: "\n"))
-        }
-        watchdog = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
-    }
-
-    private func cancelWatchdog() { watchdog?.cancel(); watchdog = nil }
-
-    // MARK: actions
-
-    func calibrate() {
-        switch state {
-        case .needsCalibration:
-            state = .calibrating
-            session?.send(" ")
-            arm(30, "Calibration did not finish.")
-        case .ready:
-            state = .calibrating            // spotread answers 'k' with the calibration prompt
-            session?.send("k")
-            arm(15, "spotread did not ask for calibration.")
-        default: break
-        }
-    }
-
-    func read() {
-        guard state == .ready || state == .retry else { return }
-        state = .reading
-        session?.send(" ")
-        arm(20, "The reading did not finish.")
     }
 
     func togglePaperArm() { paperArmed.toggle() }
@@ -952,7 +486,7 @@ final class DensityModel: ObservableObject {
         if unsavedCount > 0 {
             let a = NSAlert()
             a.messageText = "\(unsavedCount) reading\(unsavedCount == 1 ? "" : "s") not saved"
-            a.informativeText = "Clear starts numbering again at 1, and the next CSV file holds only the readings taken after it. Save these readings first?"
+            a.informativeText = "Clearing the readings starts numbering again at 1, and the next CSV file holds only the readings taken after it. Save these readings first?"
             a.addButton(withTitle: "Save as CSV…")
             a.addButton(withTitle: "Clear without saving")
             a.addButton(withTitle: "Cancel")
@@ -1010,15 +544,15 @@ final class DensityModel: ObservableObject {
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
             cannotAdd(url, "It is not UTF-8 text."); return
         }
-        var existing = DensityModel.normalizedCSV(raw)
-        if DensityModel.headerLine(existing) == DensityModel.headerBeforeSuspect {
+        var existing = CSVText.normalizedCSV(raw)
+        if CSVText.headerLine(existing) == DensityModel.headerBeforeSuspect {
             existing = DensityModel.upgradedToSuspect(existing)
         }
         if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && DensityModel.headerLine(existing) != DensityModel.csvHeader {
+            && CSVText.headerLine(existing) != DensityModel.csvHeader {
             cannotAdd(url, "Its columns differ from this version of QuickDensity (files from builds 1 and 2 have no session column)."); return
         }
-        csvPrefix = DensityModel.prefix(keeping: existing, droppingSession: sessionID)
+        csvPrefix = CSVText.prefix(keeping: existing, droppingSession: sessionID)
         csvURL = url
         writeCSV()
     }
@@ -1032,24 +566,10 @@ final class DensityModel: ObservableObject {
 
     func stopSaving() { csvURL = nil }
 
-    /// Strips a UTF-8 byte-order mark and converts CRLF / CR line ends to LF.
-    static func normalizedCSV(_ s: String) -> String {
-        var t = s
-        if t.hasPrefix("\u{FEFF}") { t.removeFirst() }
-        return t.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    }
-
     /// The session's ID as written in the CSV's first column.
     var sessionID: String {
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime]; iso.timeZone = .current
         return iso.string(from: sessionStart)
-    }
-
-    /// Existing file content to keep when adding: every line except rows from this same session
-    /// (so a file this session already wrote to never gets its rows twice).
-    static func prefix(keeping normalized: String, droppingSession id: String) -> String {
-        let kept = normalized.components(separatedBy: "\n").filter { !$0.isEmpty && !$0.hasPrefix(id + ",") }
-        return kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
     }
 
     /// The header written by builds 3–9, before the suspect column.
@@ -1064,10 +584,6 @@ final class DensityModel: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    static func headerLine(_ normalized: String) -> String {
-        (normalized.components(separatedBy: "\n").first ?? "").trimmingCharacters(in: .whitespaces)
-    }
-
     func label(for id: UUID) -> String { readings.first(where: { $0.id == id })?.label ?? "" }
 
     func relabel(_ id: UUID, _ label: String) {
@@ -1075,76 +591,6 @@ final class DensityModel: ObservableObject {
             readings[i].label = label
             if readings[i].number <= savedThrough { dirtyLabels.insert(readings[i].number) }   // unsaved until written
             scheduleCSV()
-        }
-    }
-
-    // MARK: spotread output
-
-    private func handle(text: String) {
-        for event in splitter.feed(text) {
-            switch event {
-            case .line(let l): handle(line: l)
-            case .prompt(let k): handle(prompt: k)
-            }
-        }
-    }
-
-    static let usbLostMessage = "The i1Pro 3 stopped answering over USB, so spotread was stopped. Your readings are kept. Unplug the i1Pro 3, plug it back in, then click Restart."
-
-    private func handle(line: String) {
-        if SpotreadNotice.isUSBError(line) {
-            usbErrors += 1
-            if usbErrors >= 20 && !usbLost {
-                usbLost = true
-                lastMessage = ""       // an earlier calibration message no longer applies
-                cancelWatchdog()
-                state = .failed(Self.usbLostMessage)
-                session?.stop()
-            }
-            return
-        }
-        if let msg = SpotreadNotice.calibrationFailure(line) { lastMessage = msg }
-        recentLines.append(line)
-        if SpotreadNotice.isNoInstrument(line) { noInstrument = true }
-        if SpotreadNotice.isFilterUnsupported(line) { filterUnsupported = true }
-        if recentLines.count > 8 { recentLines.removeFirst(recentLines.count - 8) }
-        assembler.take(line: line)
-        if line.contains("Calibration complete") {
-            lastCalibrated = Date()
-            lastMessage = Self.messageAfterCalibration(lastMessage, paperRelative: paperRelative, hasPaper: paper != nil)
-        }
-    }
-
-    private func handle(prompt: PromptKind) {
-        if session?.stopping == true { return }
-        switch prompt {
-        case .calibrate:
-            assembler.reset()
-            if state == .reading { lastMessage = "That reading did not happen. Calibrate, then read again." }
-            cancelWatchdog()
-            state = .needsCalibration
-        case .read:
-            cancelWatchdog()
-            if let r = assembler.flush() {
-                switch r {
-                case .complete(let p): finish(p)
-                case .rejected(let why):
-                    lastMessage = "spotread's output for that reading was incomplete (\(why)). Read again; details are in ~/Library/Logs/QuickDensity."
-                }
-            } else if lastMessage.hasPrefix("That reading failed") {
-                lastMessage = "Ready. Read again."
-            }
-            state = .ready
-        case .retry:
-            assembler.reset()
-            cancelWatchdog()
-            if state == .calibrating {
-                lastMessage = "Calibration failed. Put the i1Pro 3 flat on its white tile and click Calibrate."
-                state = .needsCalibration
-            } else {
-                lastMessage = "That reading failed. Place the instrument flat on the patch, then click Read to try again."
-                state = .retry
-            }
         }
     }
 
@@ -1216,64 +662,8 @@ final class DensityModel: ObservableObject {
     }
 }
 
-// MARK: - Views
-
 func relative(_ r: Reading, _ i: Int) -> Double? {
     r.paper.flatMap { p in r.d.statusT[safe: i].flatMap { a in p.d.statusT[safe: i].map { a - $0 } } }
-}
-
-struct StatusBar: View {
-    @ObservedObject var m: DensityModel
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Circle().fill(color).frame(width: 10, height: 10).padding(.top, 4)
-            Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            switch m.state {
-            case .needsCalibration:
-                Button("Calibrate") { m.calibrate() }.keyboardShortcut(.defaultAction)
-            case .ready:
-                Button("Calibrate") { m.calibrate() }
-            case .retry:
-                Button("Read") { m.read() }.keyboardShortcut(.defaultAction)
-            case .stray:
-                Button("Stop it and start") { m.stopStrayAndStart() }
-            case .busy, .stopped:
-                Button("Retry") { m.restart() }
-            case .noSpotread:
-                Button("Choose spotread…") { m.chooseSpotread() }
-            case .quarantined(let folder):
-                Button("Allow ArgyllCMS") { m.allowArgyll(folder) }.keyboardShortcut(.defaultAction)
-            default: EmptyView()
-            }
-            Button("Restart") { m.restart() }.help("Restart spotread")
-        }
-    }
-    var color: Color {
-        switch m.state {
-        case .ready: return .green
-        case .needsCalibration, .calibrating, .reading, .starting, .retry: return .orange
-        default: return .red
-        }
-    }
-    var text: String {
-        let t = DateFormatter(); t.timeStyle = .short
-        switch m.state {
-        case .starting: return "Starting spotread…"
-        case .needsCalibration: return "Place the i1Pro 3 on its white tile, then click Calibrate."
-        case .calibrating: return "Calibrating…"
-        case .ready: return "Ready" + (m.lastCalibrated.map { " · calibrated \(t.string(from: $0))" } ?? "")
-            + " · press the instrument button to read"
-        case .reading: return "Reading…"
-        case .retry: return "Waiting to retry the failed reading. Click Read, or Restart to recalibrate."
-        case .busy(let s): return s
-        case .stray: return "Another spotread is already running and may hold the i1Pro 3. Stopping it also stops any spotread open in Terminal."
-        case .failed(let s): return s
-        case .noSpotread: return "ArgyllCMS not found. Install it with Homebrew (brew install argyll-cms) and click Restart. Downloaded it from argyllcms.com? Click Choose spotread… and pick bin/spotread in the Argyll_V… folder."
-        case .quarantined(let f): return "macOS is blocking ArgyllCMS because it was downloaded from the web. Click Allow ArgyllCMS to clear the download mark from \(f)."
-        case .stopped: return "spotread is not running."
-        }
-    }
 }
 
 struct BigReadout: View {
@@ -1344,6 +734,7 @@ struct ColumnSpec {
             ColumnSpec(id: "lab", title: "Lab", width: 130, min: 110, max: 2000, tip: ""),
         ]
     }
+
     /// The key AppKit saves the widths under, one per view.
     static func autosaveName(_ mode: DisplayMode) -> String { mode == .isoVisual ? "ReadingsTable.isoVisual" : "ReadingsTable.statusT" }
 }
@@ -1545,7 +936,7 @@ struct ContentView: View {
                         .help("Add this session's readings to a QuickDensity CSV you already have.")
                 }
                 Spacer()
-                Button("Clear") { m.clearReadings() }.disabled(m.visibleReadings.isEmpty)
+                Button("Clear readings") { m.clearReadings() }.disabled(m.visibleReadings.isEmpty)
                     .help("Starts a new set: numbering starts again at 1, and the next CSV file holds only readings taken after this. Readings already saved stay in their file.")
                 Text(AppVersion.display).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     .help("QuickDensity version and build number")
@@ -1564,16 +955,7 @@ struct SettingsView: View {
             Text("Changing this restarts spotread. You will need to calibrate again and re-read the paper. The measurement condition (M0/M1/M2) is in the main window.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Divider()
-            LabeledContent("spotread") {
-                Text(m.spotreadPath ?? "not found").font(.caption).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Button("Choose…") { m.chooseSpotread() }
-                Button("Find automatically") { m.findSpotreadAutomatically() }
-            }
-            Text("QuickDensity looks for ArgyllCMS from Homebrew, MacPorts, or an Argyll_V… folder downloaded from argyllcms.com. Choose spotread yourself if it is somewhere else.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            SpotreadSettings(m: m)
         }
         .padding(20).frame(width: 460)
     }
@@ -1585,20 +967,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model?.flushPendingCSV()
-        guard let m = model, m.unsavedCount > 0 else { return .terminateNow }
-        let a = NSAlert()
-        a.messageText = "\(m.unsavedCount) reading\(m.unsavedCount == 1 ? "" : "s") not saved"
-        a.informativeText = "Save them to a CSV file before quitting?"
-        a.addButton(withTitle: "Save as CSV…")
-        a.addButton(withTitle: "Quit without saving")
-        a.addButton(withTitle: "Cancel")
-        switch a.runModal() {
-        case .alertFirstButtonReturn:
-            m.newCSV()
-            return m.csvURL != nil ? .terminateNow : .terminateCancel
-        case .alertSecondButtonReturn: return .terminateNow
-        default: return .terminateCancel
-        }
+        guard let m = model else { return .terminateNow }
+        return mayQuit(unsaved: m.unsavedCount, save: { m.newCSV(); return m.unsavedCount == 0 }) ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) { model?.shutdown() }

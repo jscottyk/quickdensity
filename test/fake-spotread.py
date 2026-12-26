@@ -3,6 +3,10 @@
 
 Prints spotread's prompts and readings in its format and answers single keys,
 as spotread does. Run the app with QUICKDENSITY_SPOTREAD set to this file's path.
+With -a it prints ambient light readings, as `spotread -a` does. FAKE_SPOTREAD_NO_DIFFUSER=1
+makes the first of those fail as if the diffuser were missing. FAKE_SPOTREAD_LUX=12-18 sets their range.
+The app does not pass its environment to spotread, so to use a FAKE_ setting in the window,
+point QUICKDENSITY_SPOTREAD at a small shell script that sets it and runs this file.
 """
 import os, random, sys, termios, tty
 
@@ -47,6 +51,17 @@ if os.environ.get("FAKE_SPOTREAD_REFUSE_FILTER") and "-F" in sys.argv[1:]:
     say("Setting requested filter not supported by instrument\r\n")
     sys.exit(255)
 
+def light():
+    lo, hi = os.environ.get("FAKE_SPOTREAD_LUX", "350-480").split("-")
+    y = random.uniform(float(lo), float(hi))
+    say(f"\r\n\r\n Result is XYZ: {y*0.983:.6f} {y:.6f} {y*0.823:.6f}, D50 Lab: 168.010061 5.192349 0.198601\r\n"
+        f" Ambient = {y:.1f} Lux, CCT = 4823K (Duv 0.0003)\r\n"
+        f" Suggested EV @ ISO100 for {y:.1f} Lux incident light = 7.3\r\n"
+        " Color Rendering Index (Ra) = 95.9 [ R9 = 98.9 ]\r\n"
+        " IES TM-30-15 Rf = 93.92 Rg = 102.87 CCT = 4823 Duv = -0.000722\r\n")
+
+ambient = "-a" in sys.argv[1:]
+no_diffuser = bool(os.environ.get("FAKE_SPOTREAD_NO_DIFFUSER"))
 calibrate(True)
 while True:
     say(READ_PROMPT)
@@ -56,4 +71,8 @@ while True:
         if key() in "qQ\x1b": sys.exit(0)
         continue
     if c == "k": calibrate(False); continue
-    reading()
+    if ambient and no_diffuser:
+        no_diffuser = False
+        say("\r\n\r\nSpot read failed due to the sensor being in the wrong position\r\n(Ambient measurement adapter should be fitted)\r\n")
+        continue
+    light() if ambient else reading()

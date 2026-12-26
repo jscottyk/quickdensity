@@ -16,13 +16,15 @@ Check important readings against another instrument or program.
 - ArgyllCMS (tested with 3.5.0), installed separately: Homebrew `brew install argyll-cms`, or the download from [argyllcms.com](https://www.argyllcms.com)
 - The instrument must not be held by other software. With X-Rite i1Profiler installed, quit i1Profiler before reading; its device service releases the instrument when it quits.
 
-The app looks for `spotread` in this order: `QUICKDENSITY_SPOTREAD` (a stand-in for testing), a path chosen in Settings, Homebrew (`/opt/homebrew/bin`), MacPorts (`/opt/local/bin`), `/usr/local/bin`, an `Argyll_V*` folder from argyllcms.com in the home folder, `~/Applications`, `/Applications`, `/usr/local` or `/opt` (newest version first), then the login shell's PATH. Downloads, Desktop and Documents are not searched, because listing them makes macOS ask for permission; Choose spotread… covers a copy there. A downloaded Argyll that still carries macOS's quarantine mark is detected, and Allow ArgyllCMS clears it (`xattr -dr com.apple.quarantine`) when you click it.
+The app looks for `spotread` in this order: `QUICKDENSITY_SPOTREAD` (a stand-in for testing), a path chosen in Settings, Homebrew (`/opt/homebrew/bin`), MacPorts (`/opt/local/bin`), `/usr/local/bin`, an `Argyll_V*` folder from argyllcms.com in the home folder, `~/Applications`, `/Applications`, `/usr/local` or `/opt` (newest version first), then the login shell's PATH. Downloads, Desktop and Documents are not searched, because listing them makes macOS ask for permission; Choose spotread… covers a copy there. A downloaded Argyll that still carries macOS's quarantine mark is detected, and Allow ArgyllCMS clears it when you click it: on the `Argyll_V*` folder, or on the `spotread` file alone if it is anywhere else.
 
 ## Install
 
-Download the zip from [Releases](../../releases), unzip it, and drag `QuickDensity.app` to Applications. The beta is not notarized by Apple, so macOS refuses it the first time: open System Settings > Privacy & Security, click Open Anyway next to QuickDensity, then open it again. `README.txt` in the zip covers installing ArgyllCMS and using the app.
+Download the zip only from [Releases](../../releases), where GitHub shows its SHA-256 checksum (compare with `shasum -a 256`). Unzip it, and drag `QuickDensity.app` to Applications. The beta is not notarized by Apple, so macOS refuses it the first time: open System Settings > Privacy & Security, click Open Anyway next to QuickDensity, then open it again. `README.txt` in the zip covers installing ArgyllCMS and using the app.
 
 ## Build from source
+
+`QuickDensity.swift` is the app; `Spotread.swift` finds and runs `spotread`.
 
 Needs the Xcode Command Line Tools (not the full Xcode).
 
@@ -33,7 +35,7 @@ cp -R build/QuickDensity.app /Applications/
 
 From the repo folder, `build/QuickDensity.app/Contents/MacOS/QuickDensity --selftest` runs the built-in tests (parser, ArgyllCMS search, CSV, Clear and Clear paper). `test/fake-spotread.py` stands in for `spotread` when there is no instrument: `QUICKDENSITY_SPOTREAD="$PWD/test/fake-spotread.py" build/QuickDensity.app/Contents/MacOS/QuickDensity`. `./make-zip.sh` builds the release zip.
 
-spotread sessions are logged to `~/Library/Logs/QuickDensity/`. Please attach the session log to a bug report.
+spotread sessions are logged to `~/Library/Logs/QuickDensity/`. The newest 20 are kept. Please attach the session log to a bug report; it includes the instrument's serial number (after `S/N`), so delete that first if you don't want it public.
 
 ## Reporting problems
 
